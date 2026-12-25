@@ -1,7 +1,7 @@
 """Markdown 感知分块器
 
 根据 Markdown 标题层级结构进行分块，保持每个章节的语义完整性。
-对于超过 chunk_size 的章节，内部使用递归字符分割。
+超长章节中的表格按完整行分块并重复表头，其余正文使用递归字符分割。
 """
 
 import re
@@ -40,7 +40,7 @@ class MarkdownChunker(BaseChunker):
         """初始化 Markdown 分块器
 
         Args:
-            chunk_size: 每个 chunk 的最大字符数
+            chunk_size: 分块字符预算。表头与单行合计超长时，保留完整行并允许超出预算。
             chunk_overlap: 递归分割时的重叠字符数
             include_heading_context: 是否在子章节 chunk 前附加父级标题路径
             max_heading_depth: 最大识别的标题深度 (1-6)
@@ -89,10 +89,7 @@ class MarkdownChunker(BaseChunker):
         sections = self._parse_sections(text)
 
         if not sections:
-            # 没有识别到标题结构，回退到递归分割
-            return await self._fallback_chunker.chunk(
-                text, chunk_size=chunk_size, chunk_overlap=chunk_overlap
-            )
+            return await self._split_body(text, chunk_size, chunk_overlap)
 
         # 将 sections 转换为 raw chunks
         raw_chunks = await self._sections_to_chunks(sections, chunk_size, chunk_overlap)
@@ -144,15 +141,85 @@ class MarkdownChunker(BaseChunker):
                 else chunk_overlap
             )
 
-            sub_chunks = await self._fallback_chunker.chunk(
-                section_text,
-                chunk_size=effective_chunk_size,
-                chunk_overlap=effective_overlap,
+            sub_chunks = await self._split_body(
+                section_text, effective_chunk_size, effective_overlap
             )
             for i, sub_chunk in enumerate(sub_chunks):
                 raw_chunks.append((sub_chunk, True, heading_path, i > 0))
 
         return raw_chunks
+
+    async def _split_body(
+        self, text: str, chunk_size: int, chunk_overlap: int
+    ) -> list[str]:
+        """Keep character overlap inside prose and repeat column names on table chunks."""
+        options = {"chunk_size": chunk_size, "chunk_overlap": chunk_overlap}
+        if len(text) <= chunk_size or "|" not in text:
+            return await self._fallback_chunker.chunk(text, **options)
+
+        chunks: list[str] = []
+        start = 0
+        for table_start, table_end in self._table_ranges(text):
+            prose = text[start:table_start].strip()
+            if prose:
+                chunks.extend(await self._fallback_chunker.chunk(prose, **options))
+
+            lines = text[table_start:table_end].splitlines()
+            header = "\n".join(lines[:2])
+            group = [header]
+            size = len(header)
+            for row in lines[2:]:
+                # A single oversized row stays with its header, even over budget.
+                if len(group) > 1 and size + 1 + len(row) > chunk_size:
+                    chunks.append("\n".join(group))
+                    group = [header]
+                    size = len(header)
+                group.append(row)
+                size += 1 + len(row)
+            chunks.append("\n".join(group))
+            start = table_end
+
+        tail = text[start:].strip() if start else text
+        if tail:
+            chunks.extend(await self._fallback_chunker.chunk(tail, **options))
+        return chunks
+
+    def _table_ranges(self, text: str) -> list[tuple[int, int]]:
+        """Locate pipe tables outside fenced code, allowing optional outer pipes."""
+        fences = iter(self._find_fenced_code_ranges(text))
+        fence = next(fences, None)
+        ranges: list[tuple[int, int]] = []
+        pipe = re.compile(r"(?<!\\)\|")
+        lines = list(re.finditer(r"^.*$", text, re.MULTILINE))
+        i = 0
+        while i + 1 < len(lines):
+            start = lines[i].start()
+            while fence and fence[1] <= start:
+                fence = next(fences, None)
+            header = lines[i].group().strip()
+            divider = lines[i + 1].group().strip()
+            i += 1
+            if fence and fence[0] <= start:
+                continue
+            if not pipe.search(header) or "|" not in divider:
+                continue
+            cells = divider.removeprefix("|").removesuffix("|").split("|")
+            if not all(re.fullmatch(r":?-+:?", cell.strip()) for cell in cells):
+                continue
+            # Remove only the outer delimiters, preserving unnamed columns.
+            columns = pipe.split(header.removeprefix("|"))
+            if columns[-1] == "":
+                columns.pop()
+            if len(columns) != len(cells):
+                continue
+
+            i += 1
+            while i < len(lines) and pipe.search(lines[i].group()):
+                if fence and lines[i].start() >= fence[0]:
+                    break
+                i += 1
+            ranges.append((start, lines[i - 1].end()))
+        return ranges
 
     def _build_context_prefix(self, heading_path: list[str]) -> str:
         """构建标题路径前缀"""

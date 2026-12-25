@@ -48,6 +48,46 @@ async def test_markdown_chunker_keeps_fence_with_info_string_inside_code() -> No
 
 
 @pytest.mark.asyncio
+async def test_markdown_table_chunks_repeat_header_without_partial_rows() -> None:
+    header = "| 名称 | 类型 |\n| :--- | ---: |"
+    rows = [f"| 武器{i} | 双手剑 |" for i in range(10)]
+    table = "\n".join([header, *rows])
+    text = f"# 装备\n介绍\n\n## 武器\n说明\n\n{table}\n\n补充说明"
+    chunks = await MarkdownChunker(chunk_size=65, chunk_overlap=20).chunk(text)
+
+    assert chunks[:2] == ["# 装备\n介绍", "装备\n\n## 武器\n说明"]
+    assert chunks[-1] == "... 装备\n\n补充说明"
+    assert all(len(chunk) <= 65 for chunk in chunks)
+    prefix = f"... 装备\n\n{header}\n"
+    recovered = []
+    for chunk in chunks[2:-1]:
+        assert chunk.startswith(prefix)
+        recovered.extend(chunk.removeprefix(prefix).splitlines())
+    assert recovered == rows
+
+
+@pytest.mark.asyncio
+async def test_markdown_table_without_heading_keeps_oversized_row() -> None:
+    header = "名称 | 内容\n--- | ---"
+    rows = ["甲 | 简介", "乙 | " + "长" * 100, "丙 | 结尾"]
+    chunks = await MarkdownChunker().chunk(
+        "\n".join([header, *rows]), chunk_size=40, chunk_overlap=10
+    )
+    assert chunks == [f"{header}\n{row}" for row in rows]
+
+
+@pytest.mark.asyncio
+async def test_markdown_ignores_table_syntax_in_fences_and_plain_text() -> None:
+    text = (
+        "~~~md\n| a | b |\n| --- | --- |\n" + "| x | y |\n" * 8 + "~~~\n\na | b\n---\n"
+    )
+    options = {"chunk_size": 40, "chunk_overlap": 10}
+    assert await MarkdownChunker().chunk(text, **options) == (
+        await RecursiveCharacterChunker().chunk(text, **options)
+    )
+
+
+@pytest.mark.asyncio
 async def test_recursive_chunker_overlap_stays_within_chunk_size():
     text = "\n\n".join(f"p{i}-" + "a" * 35 for i in range(6))
     chunks = await RecursiveCharacterChunker(chunk_size=50, chunk_overlap=20).chunk(
